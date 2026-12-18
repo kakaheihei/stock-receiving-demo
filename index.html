@@ -238,8 +238,8 @@ function renderReceive() {
     h += `<div style="background:var(--bad-soft);color:var(--bad);padding:10px;border-radius:8px">${esc(current.error || "Something went wrong.")}</div>
       <div class="row" style="margin-top:10px"><button class="btn primary" id="retry">Retry</button><button class="btn" id="manualBtn">Add by hand</button><button class="btn" id="cancel">Skip</button></div>`;
   } else if (current.status === "multiple_matches" || current.status === "search") {
-    const title = current.status === "search" ? `${current.candidates.length} result${current.candidates.length === 1 ? "" : "s"} for "${esc(current.query)}"` : `${current.candidates.length} pressings share barcode ${esc(current.barcode)}`;
-    h += `<div style="background:var(--warn-soft);color:var(--warn);padding:8px 10px;border-radius:8px;margin-bottom:10px;font-size:14px"><b>Choose the pressing in your hands.</b> ${title}</div><div style="display:grid;gap:8px">`;
+    const title = current.loose ? `no exact barcode match for ${esc(current.barcode)}` : current.status === "search" ? `${current.candidates.length} result${current.candidates.length === 1 ? "" : "s"} for "${esc(current.query)}"` : `${current.candidates.length} pressings share barcode ${esc(current.barcode)}`;
+    h += `<div style="background:var(--warn-soft);color:var(--warn);padding:8px 10px;border-radius:8px;margin-bottom:10px;font-size:14px"><b>${current.loose ? "Possible matches from a wider search. Check each one against the record." : "Choose the pressing in your hands."}</b> ${title}</div><div style="display:grid;gap:8px">`;
     h += current.candidates.map((c, i) => `<div style="display:flex;gap:10px;align-items:center;border:1px solid var(--line);border-radius:8px;padding:10px">
       <div class="grow"><b>${esc(c.artist)} - ${esc(c.title)}</b><div style="color:var(--mute);font-size:13px">${esc(line(c))}</div></div>
       <button class="btn small primary" data-pick="${i}">Pick</button></div>`).join("");
@@ -247,6 +247,7 @@ function renderReceive() {
     if (!current.candidates.length) h = "<h2>Receive</h2>" + `<p style="color:var(--mute);margin:0">Nothing found for "${esc(current.query)}". Try fewer words, or add it by hand.</p><div class="row" style="margin-top:10px"><button class="btn" id="manualBtn">Add by hand</button><button class="btn" id="cancel">Skip</button></div>`;
   } else if (current.status === "no_match" && !current.manual) {
     h += `<div style="background:var(--bad-soft);color:var(--bad);padding:8px 10px;border-radius:8px;margin-bottom:10px;font-size:14px"><b>No match</b> for barcode ${esc(current.barcode)}. Search by catalog number or title, or enter it by hand.</div>
+      <p style="margin:0 0 10px;font-size:13px"><a href="https://www.discogs.com/search/?q=${encodeURIComponent(current.barcode)}&type=all" target="_blank" rel="noopener" style="color:var(--accent)">Check this barcode on the Discogs website</a> to see whether it is listed at all.</p>
       <div class="row"><button class="btn" id="manualBtn">Add by hand</button><button class="btn" id="cancel">Skip</button></div>`;
   } else {
     const m = current.match || { artist: "", title: "" };
@@ -341,13 +342,26 @@ async function directApi(path) {
   try {
     if (route === "/lookup") {
       const d = norm(u.searchParams.get("barcode")), hits = [], seen = new Set();
+      // Discogs stores barcodes as typed, often with spaces, so try the usual printed groupings too.
+      const forms = [];
       for (const v of variants(d)) {
+        forms.push(v);
+        if (v.length === 13) forms.push(v[0] + " " + v.slice(1, 7) + " " + v.slice(7));
+        if (v.length === 12) forms.push(v[0] + " " + v.slice(1, 6) + " " + v.slice(6, 11) + " " + v[11]);
+      }
+      for (const v of [...new Set(forms)]) {
         const r = await dget("/database/search", { barcode: v, type: "release", per_page: "25" });
         if (!r.ok) return failFor(r, d);
         for (const x of (await r.json()).results || []) if (!seen.has(x.id)) { seen.add(x.id); hits.push(x); }
         if (hits.length) break;
       }
-      if (!hits.length) return { status: "no_match", barcode: d, candidates: [] };
+      if (!hits.length) {   // last resort: wider text search on the digits; results need a human check
+        const r = await dget("/database/search", { q: d, type: "release", per_page: "10" });
+        if (!r.ok) return failFor(r, d);
+        const loose = ((await r.json()).results || []).map(mapHit);
+        if (loose.length) return { status: "multiple_matches", loose: true, barcode: d, candidates: loose };
+        return { status: "no_match", barcode: d, candidates: [] };
+      }
       if (hits.length > 1) return { status: "multiple_matches", barcode: d, candidates: hits.map(mapHit) };
       let match = mapHit(hits[0]);
       if (TOKEN) { const rr = await dget("/releases/" + hits[0].id); if (rr.ok) match = mapRelease(await rr.json(), hits[0].id); }
